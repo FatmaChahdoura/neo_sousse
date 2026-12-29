@@ -306,7 +306,13 @@ elif espace == "technicien":
                     cx.execute(text("""UPDATE intervention SET validee=true WHERE id_interv=:i AND EXISTS(
                         SELECT 1 FROM participe WHERE id_interv=:i AND id_tech=:t AND role='validateur')"""),
                         {"i": num, "t": tech})
-                terminer(f"Intervention n° {num} validée.")
+                    # le capteur réparé, puis vérifié, redevient actif (même transaction)
+                    cx.execute(text("""UPDATE capteur SET statut='actif'
+                        WHERE uuid=(SELECT uuid FROM intervention WHERE id_interv=:i AND validee)"""), {"i": num})
+                    # réparation terminée : les deux rôles sont libérés
+                    cx.execute(text("""DELETE FROM affectation
+                        WHERE uuid=(SELECT uuid FROM intervention WHERE id_interv=:i AND validee)"""), {"i": num})
+                terminer(f"Intervention n° {num} validée : le capteur est de nouveau actif.")
 elif espace == "admin":
     st.markdown('<div class="hero">Administration</div>', unsafe_allow_html=True)
     if "info_admin" in st.session_state:
