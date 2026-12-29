@@ -61,16 +61,414 @@ def q(sql):
 sites = q("""SELECT s.nom site, a.nom arrondissement, s.latitude::float lat, s.longitude::float lon, s.source_coord source
              FROM site s JOIN arrondissement a USING(id_arr) ORDER BY s.id_site""")
 zones = list(sites.arrondissement.unique())
-choix = st.sidebar.multiselect("Arrondissements", zones, default=zones) or zones
-if st.sidebar.button("Actualiser les données"):
-    st.cache_data.clear(); st.rerun()
+ESPACES = {"citoyen": ("👤", "citoyen", "citoyen_id"), "technicien": ("🔧", "technicien", "tech_id"),
+           "admin": ("⚙️", "administrateur", "admin_id")}
+
+def ouvrir(nom):
+    st.session_state["espace"] = nom
+
+espace = st.session_state.get("espace")
+st.sidebar.button("📊 Tableau de bord", on_click=ouvrir, args=(None,), width="stretch",
+                  type="secondary" if espace else "primary")
+st.sidebar.markdown("**Mes espaces**")
+for nom, (icone, libelle, cle) in ESPACES.items():
+    prefixe = "Espace" if cle in st.session_state else "Connexion"
+    st.sidebar.button(f"{icone} {prefixe} {libelle}", key=f"menu_{nom}", on_click=ouvrir, args=(nom,), width="stretch",
+                      type="primary" if espace == nom else "secondary")
+
+choix = zones
+if not espace:
+    st.sidebar.divider()
+    choix = st.sidebar.multiselect("Arrondissements", zones, default=zones) or zones
+    if st.sidebar.button("Actualiser les données"):
+        st.cache_data.clear(); st.rerun()
 st.sidebar.caption("Lieux réels. Capteurs, mesures, citoyens et trajets simulés.")
 
 def filtrer(df):
     return df[df.arrondissement.isin(choix)]
+sites = filtrer(sites)
+
+def style(fig, h=360):
+    fig.update_layout(height=h, paper_bgcolor="rgba(0,0,0,0)", plot_bgcolor="rgba(0,0,0,0)", margin=dict(l=10, r=10, t=30, b=10))
+    return fig
+
+COUL = {"actif": "#2BB3C0", "maintenance": "#F2C879", "hors_service": "#FF6B5E"}
+
+# Fonds de carte sans étiquettes : le moteur de la carte écrit mal l'arabe (lettres séparées, à l'envers).
+# Les noms des lieux sont ajoutés par l'application, en français.
+CLAIR = "https://basemaps.cartocdn.com/gl/voyager-nolabels-gl-style/style.json"
+SOMBRE = "https://basemaps.cartocdn.com/gl/dark-matter-nolabels-gl-style/style.json"
+
+def carte(couches, texte, fond=CLAIR, pitch=0, bearing=0, centre=(35.810, 10.636), zoom=12):
+    noms = pdk.Layer("TextLayer", data=sites[["site", "lat", "lon"]], get_position="[lon, lat]", get_text="site",
+                     get_size=14, get_color=[255, 255, 255] if fond == SOMBRE else [14, 32, 56],
+                     get_pixel_offset=[0, 18], character_set=pdk.types.String("auto"),
+                     background=True, get_background_color=[14, 32, 56, 220] if fond == SOMBRE else [255, 255, 255, 220])
+    st.pydeck_chart(pdk.Deck(map_style=fond, layers=[*couches, noms], tooltip={"text": texte},
+        initial_view_state=pdk.ViewState(latitude=centre[0], longitude=centre[1], zoom=zoom, pitch=pitch, bearing=bearing)), height=540)
+
+if espace == "citoyen":
+    st.markdown('<div class="hero">Espace citoyen</div>', unsafe_allow_html=True)
+    if "info" in st.session_state:
+        st.success(st.session_state.pop("info"))
+    moi = st.session_state.get("citoyen_id")
+
+    if moi is None:
+        g, dr = st.columns(2)
+        with g:
+            st.subheader("Se connecter")
+            connexion("citoyen", "citoyen_id", "citoyen1@mail.example")
+        with dr:
+            st.subheader("S’inscrire")
+            with st.form("inscription"):
+                st.caption("Les champs marqués * sont obligatoires.")
+                nom = st.text_input("Nom et prénom *")
+                adresse = st.text_input("Adresse *")
+                telephone = st.text_input("Téléphone *")
+                email = st.text_input("Email *")
+                mdp = st.text_input("Mot de passe (6 caractères au moins) *", type="password")
+                modes = st.multiselect("Mobilité préférée (facultatif)", list(q("SELECT mode FROM mode_mobilite ORDER BY mode")["mode"]))
+                if st.form_submit_button("S’inscrire"):
+                    champs = {"nom et prénom": nom.strip(), "adresse": adresse.strip(), "téléphone": telephone.strip(),
+                              "email": email.strip(), "mot de passe": mdp}
+                    vides = [libelle for libelle, valeur in champs.items() if not valeur]
+                    if vides:
+                        st.error("Champs obligatoires à remplir : " + ", ".join(vides) + ".")
+                    elif "@" not in email or len(mdp) < 6:
+                        st.error("Indiquez un email valide et un mot de passe d’au moins 6 caractères.")
+                    else:
+                        try:
+                            with engine.begin() as cx:
+                                nouveau = cx.execute(text("""INSERT INTO citoyen(nom,adresse,telephone,email,score,mot_de_passe)
+                                    VALUES(:n,:a,:t,:e,0,:m) RETURNING id_cit"""),
+                                    {"n": nom.strip(), "a": adresse.strip(), "t": telephone.strip(),
+                                     "e": email.strip().lower(), "m": hacher(mdp)}).scalar_one()
+                                for m in modes:
+                                    cx.execute(text("INSERT INTO preference VALUES(:c,:m)"), {"c": nouveau, "m": m})
+                        except IntegrityError:
+                            st.error("Cet email est déjà inscrit.")
+                        else:
+                            st.session_state["citoyen_id"] = int(nouveau)
+                            enregistrer(f"Inscription enregistrée. Bienvenue {nom.strip()} !")
+    else:
+        x = q(f"""SELECT c.nom, c.adresse, c.telephone, c.email, c.score, string_agg(p.mode, ', ') AS preferences
+            FROM citoyen c LEFT JOIN preference p USING(id_cit) WHERE c.id_cit={int(moi)} GROUP BY c.id_cit""").iloc[0]
+        g, dr = st.columns([4, 1])
+        g.subheader(f"Bonjour {x.nom}")
+        if dr.button("Se déconnecter", key="sortir_citoyen"):
+            del st.session_state["citoyen_id"]
+            st.rerun()
+        st.markdown(f"""- Adresse : {x.adresse}
+- Téléphone : {x.telephone}
+- Email : {x.email}
+- Score d’engagement : {x.score}/100
+- Mobilité préférée : {x.preferences or "non renseignée"}""")
+
+        consultations = q("""SELECT k.id_consult, k.titre, k.date_consult, coalesce(c.nom,'Municipalité') AS propose_par,
+            k.adresse, k.latitude::float AS lat, k.longitude::float AS lon,
+            count(p.id_cit) AS participants FROM consultation k LEFT JOIN citoyen c ON c.id_cit=k.id_auteur
+            LEFT JOIN participation p USING(id_consult) GROUP BY k.id_consult, c.nom ORDER BY k.date_consult DESC, k.id_consult DESC""")
+        st.markdown("**Ajouter une consultation**")
+        if st.session_state.pop("vider_consultation", False):
+            for k in ("lieu_consult", "lieu_consult_gps", "titre_consult"):
+                st.session_state.pop(k, None)
+        titre = st.text_input("Titre de la consultation", key="titre_consult")
+        date_c = st.date_input("Date", format="DD/MM/YYYY")
+        point = None
+        if st.toggle("Indiquer l’emplacement sur la carte", key="ouvrir_consult"):
+            point = choisir_position("lieu_consult")
+        adresse = ""
+        if point:
+            adresse = st.text_input("Adresse (modifiable)", value=adresse_de(*point),
+                                    key=f"adresse_{point[0]}_{point[1]}")
+            repere = st.text_input("Précision (rue, numéro, bâtiment ou repère proche)", key=f"repere_{point[0]}_{point[1]}")
+            st.caption(f"Position exacte enregistrée : {point[0]}, {point[1]}")
+            if repere.strip():
+                adresse = f"{repere.strip()}, {adresse}"
+        if st.button("Ajouter la consultation"):
+            if not titre.strip():
+                st.error("Indiquez un titre.")
+            elif not point:
+                st.error("Choisissez l’emplacement sur la carte.")
+            else:
+                with engine.begin() as cx:
+                    cx.execute(text("""INSERT INTO consultation(titre,date_consult,id_auteur,latitude,longitude,adresse)
+                        VALUES(:t,:d,:a,:la,:lo,:ad)"""),
+                        {"t": titre.strip(), "d": date_c, "a": moi, "la": point[0], "lo": point[1], "ad": adresse.strip()})
+                st.session_state["vider_consultation"] = True
+                enregistrer("Consultation ajoutée : +10 points d’engagement.")
+        st.subheader("Mon historique de participation")
+        st.dataframe(q(f"""SELECT k.titre AS consultation, k.date_consult, p.date_participation FROM participation p
+            JOIN consultation k USING(id_consult) WHERE p.id_cit={int(moi)} ORDER BY p.date_participation DESC"""),
+            hide_index=True, width="stretch")
+        st.subheader("Toutes les consultations")
+        st.caption("Cliquez sur une consultation pour y participer.")
+        selection = st.dataframe(consultations.drop(columns=["id_consult", "lat", "lon"]), hide_index=True, width="stretch",
+                             on_select="rerun", selection_mode=["single-row", "single-cell"],
+                             key=f"tab_consult_{len(consultations)}").selection
+        lignes = list(selection.rows) or [c[0] for c in selection.cells]
+        if lignes:
+            k = consultations.iloc[lignes[0]]
+            deja = not q(f"SELECT 1 FROM participation WHERE id_cit={int(moi)} AND id_consult={int(k.id_consult)}").empty
+            if deja:
+                st.info(f"Vous participez déjà à « {k.titre} ».")
+            elif st.button(f"Participer à « {k.titre} »", type="primary"):
+                with engine.begin() as cx:
+                    cx.execute(text("INSERT INTO participation VALUES(:c,:k,current_date) ON CONFLICT DO NOTHING"),
+                               {"c": moi, "k": int(k.id_consult)})
+                enregistrer("Participation enregistrée : +5 points d’engagement.")
+        situees = consultations.dropna(subset=["lat", "lon"])[["titre", "adresse", "lat", "lon"]]
+        if not situees.empty:
+            carte([pdk.Layer("ScatterplotLayer", data=situees, get_position="[lon, lat]", get_radius=60, radius_min_pixels=7,
+                             get_fill_color=[124, 58, 237], pickable=True)], "{titre}\n{adresse}")
+elif espace == "technicien":
+    st.markdown('<div class="hero">Espace technicien</div>', unsafe_allow_html=True)
+    if "info_tech" in st.session_state:
+        st.success(st.session_state.pop("info_tech"))
+    tech = st.session_state.get("tech_id")
+    if tech is None:
+        st.subheader("Connexion technicien")
+        connexion("technicien", "tech_id", "tech1@neosousse.example")
+    else:
+        techs = q("SELECT id_tech, nom, certification FROM technicien ORDER BY id_tech")
+        noms = {int(r.id_tech): f"{r.nom} ({r.certification})" for r in techs.itertuples()}
+        g, dr = st.columns([4, 1])
+        g.subheader(f"Connecté : {noms[tech]}")
+        if dr.button("Se déconnecter", key="sortir_tech"):
+            del st.session_state["tech_id"]
+            st.rerun()
+
+        ROLES = {"intervenant": "réparateur", "validateur": "vérificateur"}
+
+        def lire(sql, **p):  # sans cache : les rôles changent pendant que d'autres techniciens travaillent
+            with engine.connect() as cx:
+                return pd.read_sql(text(sql), cx, params=p)
+
+        def terminer(message):
+            st.session_state["info_tech"] = message
+            st.cache_data.clear()
+            st.rerun()
+
+        miens = lire("""SELECT a.uuid::text AS uuid, c.code, a.role, v.id_tech AS verificateur,
+            EXISTS(SELECT 1 FROM intervention i WHERE i.uuid=a.uuid AND NOT i.validee) AS en_attente
+            FROM affectation a JOIN capteur c USING(uuid)
+            LEFT JOIN affectation v ON v.uuid=a.uuid AND v.role='validateur'
+            WHERE a.id_tech=:t AND (c.statut<>'actif'
+                OR EXISTS(SELECT 1 FROM intervention i WHERE i.uuid=a.uuid AND NOT i.validee))
+            ORDER BY c.code""", t=tech)
+        st.markdown("**Mes capteurs**")
+        if miens.empty:
+            st.info("L’administrateur ne vous a encore attribué aucun capteur.")
+        for m in miens.itertuples():
+            etat = "rapport en attente de vérification" if m.en_attente else "en cours"
+            st.write(f"{m.code} : {ROLES[m.role]} ({etat})")
+
+        for m in miens[(miens.role == "intervenant") & ~miens.en_attente.astype(bool)].itertuples():
+            with st.expander(f"Saisir le rapport de réparation : {m.code}"):
+                if pd.isna(m.verificateur):
+                    st.info("L’administrateur doit d’abord attribuer un vérificateur à ce capteur.")
+                    continue
+                valideur = int(m.verificateur)
+                st.caption(f"Vérificateur : {noms[valideur]}")
+                with st.form(f"rapport_{m.uuid}"):
+                    g, dr = st.columns(2)
+                    nature = g.selectbox("Nature", ["predictive", "corrective", "curative"])
+                    jour = dr.date_input("Date", format="DD/MM/YYYY", max_value=dt.date.today())
+                    heure = g.time_input("Heure")
+                    duree = dr.number_input("Durée (minutes)", min_value=1, value=45)
+                    cout = g.number_input("Coût (DT)", min_value=0.0, value=100.0)
+                    co2 = dr.number_input("Réduction de CO₂", min_value=0.0, value=0.0)
+                    eco = st.number_input("Économie générée (DT, interventions prédictives)", min_value=0.0, value=0.0)
+                    if st.form_submit_button("Envoyer au vérificateur"):
+                        with engine.begin() as cx:
+                            moy = cx.execute(text("SELECT avg(duree_min)::float, avg(cout)::float FROM intervention WHERE nature=:n"),
+                                             {"n": nature}).first()
+                            conforme = not (moy[0] and (duree > 1.5 * moy[0] or cout > 1.5 * moy[1]))
+                            num = cx.execute(text("""INSERT INTO intervention(date_heure,nature,duree_min,cout,reduction_co2,economie,validation_ia,validee,uuid)
+                                VALUES(:d,:n,:du,:c,:r,:e,:ia,false,:u) RETURNING id_interv"""),
+                                {"d": dt.datetime.combine(jour, heure).astimezone(), "n": nature, "du": duree, "c": cout, "r": co2,
+                                 "e": eco if nature == "predictive" else 0, "ia": conforme, "u": m.uuid}).scalar_one()
+                            for t, r in ((tech, "intervenant"), (valideur, "validateur")):
+                                cx.execute(text("INSERT INTO participe VALUES(:i,:t,:r)"), {"i": num, "t": t, "r": r})
+                        terminer(f"Rapport n° {num} envoyé à {noms[valideur]}.")
+
+        attente = lire("""SELECT i.id_interv AS numero, c.code AS capteur, i.nature, i.date_heure, i.duree_min, i.cout, i.validation_ia
+            FROM intervention i JOIN capteur c USING(uuid) JOIN participe p USING(id_interv)
+            WHERE NOT i.validee AND p.role='validateur' AND p.id_tech=:t ORDER BY 1""", t=tech)
+        st.markdown("**Rapports à vérifier**")
+        if attente.empty:
+            st.info("Aucun rapport en attente de votre vérification.")
+        else:
+            st.dataframe(attente, hide_index=True, width="stretch")
+            num = st.selectbox("Numéro à valider", [int(n) for n in attente.numero])
+            if st.button("Valider l’intervention"):
+                with engine.begin() as cx:
+                    cx.execute(text("""UPDATE intervention SET validee=true WHERE id_interv=:i AND EXISTS(
+                        SELECT 1 FROM participe WHERE id_interv=:i AND id_tech=:t AND role='validateur')"""),
+                        {"i": num, "t": tech})
+                terminer(f"Intervention n° {num} validée.")
+elif espace == "admin":
+    st.markdown('<div class="hero">Administration</div>', unsafe_allow_html=True)
+    if "info_admin" in st.session_state:
+        st.success(st.session_state.pop("info_admin"))
+
+    def termine(message):
+        st.session_state["info_admin"] = message
+        st.cache_data.clear()
+        st.rerun()
+
+    if st.session_state.get("admin_id") is None:
+        st.subheader("Connexion administrateur")
+        connexion("administrateur", "admin_id", "admin@neosousse.example")
+    else:
+        if st.button("Se déconnecter", key="sortir_admin"):
+            del st.session_state["admin_id"]
+            st.rerun()
+        st.markdown("**Attribuer les rôles des techniciens**")
+        techs = q("SELECT id_tech, nom, certification FROM technicien ORDER BY id_tech")
+        noms_t = {0: "Aucun", **{int(r.id_tech): f"{r.nom} ({r.certification})" for r in techs.itertuples()}}
+        liste = q("SELECT uuid::text AS uuid, code, type, statut FROM capteur WHERE statut IN ('maintenance','hors_service') ORDER BY code")
+        capt = {r.uuid: f"{r.code} ({r.type}, {r.statut})" for r in liste.itertuples()}
+        if not capt:
+            st.info("Aucun capteur en maintenance ou hors service.")
+        else:
+            uuid = st.selectbox("Capteur à affecter", list(capt), format_func=capt.get)
+            with engine.connect() as cx:
+                pris = dict(cx.execute(text("SELECT role, id_tech FROM affectation WHERE uuid=:u"), {"u": uuid}).fetchall())
+                en_attente = cx.execute(text("SELECT count(*) FROM intervention WHERE uuid=:u AND NOT validee"), {"u": uuid}).scalar()
+            g, dr = st.columns(2)
+            nouveaux = {}
+            for col, role, libelle in ((g, "intervenant", "Réparateur"), (dr, "validateur", "Vérificateur")):
+                actuel_t = int(pris.get(role, 0))
+                nouveaux[role] = col.selectbox(libelle, list(noms_t), format_func=noms_t.get,
+                                               index=list(noms_t).index(actuel_t), key=f"{role}_{uuid}")
+                if actuel_t and nouveaux[role] != actuel_t:
+                    col.warning(f"Ce capteur a déjà un {libelle.lower()} : {noms_t[actuel_t]}. Il sera remplacé.", icon="⚠️")
+            meme = nouveaux["intervenant"] and nouveaux["intervenant"] == nouveaux["validateur"]
+            if meme:
+                st.error("Un technicien ne peut pas être à la fois réparateur et vérificateur du même capteur.", icon="⚠️")
+            if en_attente:
+                st.info("Un rapport de ce capteur attend sa vérification : les rôles sont modifiables après la validation.")
+            if st.button("Enregistrer les rôles", disabled=bool(meme or en_attente)):
+                try:
+                    with engine.begin() as cx:
+                        cx.execute(text("DELETE FROM affectation WHERE uuid=:u"), {"u": uuid})
+                        for role, t in nouveaux.items():
+                            if t:
+                                cx.execute(text("INSERT INTO affectation(uuid,role,id_tech) VALUES(:u,:r,:t)"), {"u": uuid, "r": role, "t": t})
+                except IntegrityError:
+                    st.error("Enregistrement refusé par la base. Actualisez puis réessayez.")
+                else:
+                    termine(f"Rôles enregistrés pour le capteur {capt[uuid]}.")
+            affectes = q("""SELECT c.code AS capteur,
+                max(t.nom) FILTER (WHERE a.role='intervenant') AS reparateur,
+                max(t.nom) FILTER (WHERE a.role='validateur') AS verificateur
+                FROM affectation a JOIN capteur c USING(uuid) JOIN technicien t USING(id_tech)
+            WHERE c.statut IN ('maintenance','hors_service') GROUP BY c.code ORDER BY c.code""")
+            st.dataframe(affectes, hide_index=True, width="stretch")
+        st.divider()
+        props = q("SELECT id_prop, nom FROM proprietaire ORDER BY id_prop")
+        noms_p = dict(zip(props.id_prop.astype(int), props.nom))
+        lieux = q("SELECT id_site, nom FROM site ORDER BY id_site")
+        noms_s = dict(zip(lieux.id_site.astype(int), lieux.nom))
+        st.markdown("**Ajouter un capteur**")
+        if st.session_state.pop("vider_capteur", False):
+            for k in ("lieu_capteur", "lieu_capteur_gps"):
+                st.session_state.pop(k, None)
+        type_c = st.selectbox("Type", ["air", "trafic", "energie", "dechets", "eclairage"])
+        prop_c = st.selectbox("Propriétaire", list(noms_p), format_func=noms_p.get)
+        pose = st.date_input("Date d’installation", format="DD/MM/YYYY", max_value=dt.date.today())
+        point = None
+        if st.toggle("Placer le capteur sur la carte", key="ouvrir_capteur"):
+            point = choisir_position("lieu_capteur")
+        if point:
+            with st.expander("Ajouter une nouvelle zone à cet endroit"):
+                nom_z = st.text_input("Nom de la zone", key="nom_zone")
+                arrs = q("SELECT id_arr, nom FROM arrondissement ORDER BY id_arr")
+                noms_a = dict(zip(arrs.id_arr.astype(int), arrs.nom))
+                arr_z = st.selectbox("Arrondissement", [*noms_a, 0], format_func=lambda i: noms_a.get(i, "Nouvel arrondissement"))
+                nom_a = st.text_input("Nom du nouvel arrondissement", key="nom_arr") if arr_z == 0 else ""
+                if st.button("Créer la zone"):
+                    if not nom_z.strip() or (arr_z == 0 and not nom_a.strip()):
+                        st.error("Indiquez le nom de la zone et, s’il est nouveau, celui de l’arrondissement.")
+                    else:
+                        try:
+                            with engine.begin() as cx:
+                                if arr_z == 0:
+                                    arr_z = cx.execute(text("INSERT INTO arrondissement(nom) VALUES(:n) RETURNING id_arr"),
+                                                       {"n": nom_a.strip()}).scalar_one()
+                                cx.execute(text("""INSERT INTO site(nom,latitude,longitude,source_coord,id_arr)
+                                    VALUES(:n,:la,:lo,:src,:a)"""),
+                                    {"n": nom_z.strip(), "la": point[0], "lo": point[1], "a": int(arr_z),
+                                     "src": f"https://www.openstreetmap.org/?mlat={point[0]}&mlon={point[1]}#map=17/{point[0]}/{point[1]}"})
+                        except IntegrityError:
+                            st.error("Une zone ou un arrondissement porte déjà ce nom.")
+                        else:
+                            st.session_state.pop(f"site_{point[0]}_{point[1]}", None)
+                            termine(f"Zone « {nom_z.strip()} » créée. Vous pouvez maintenant y ajouter le capteur.")
+            proche = q("SELECT id_site, latitude::float lat, longitude::float lon FROM site")
+            proche["d"] = (proche.lat - point[0]) ** 2 + ((proche.lon - point[1]) * 0.81) ** 2
+            defaut = int(proche.sort_values("d").id_site.iloc[0])
+            site_c = st.selectbox("Lieu de rattachement (le plus proche est proposé)", list(noms_s), format_func=noms_s.get,
+                                  index=list(noms_s).index(defaut), key=f"site_{point[0]}_{point[1]}")
+            st.caption(f"Position : {point[0]}, {point[1]}. {adresse_de(*point)}")
+        if st.button("Ajouter le capteur"):
+            if not point:
+                st.error("Placez d’abord le capteur sur la carte.")
+            else:
+                with engine.begin() as cx:
+                    cx.execute(text("LOCK TABLE capteur IN SHARE ROW EXCLUSIVE MODE"))
+                    n = cx.execute(text("SELECT coalesce(max(split_part(code,'-',3)::int),-1)+1 FROM capteur WHERE id_site=:s"),
+                                   {"s": site_c}).scalar_one()
+                    code_c = f"CAP-{site_c}-{n:02d}"
+                    cx.execute(text("""INSERT INTO capteur(code,type,statut,latitude,longitude,date_installation,id_site,id_prop)
+                        VALUES(:c,:t,'actif',:la,:lo,:d,:s,:p)"""),
+                        {"c": code_c, "t": type_c, "la": point[0], "lo": point[1], "d": pose, "s": site_c, "p": prop_c})
+                st.session_state["vider_capteur"] = True
+                termine(f"Capteur {code_c} ajouté.")
+
+        # la clé change après un ajout réussi : le formulaire se vide, mais reste rempli en cas d'erreur
+        n_prop = st.session_state.get("n_prop", 0)
+        with st.form(f"nouveau_proprietaire_{n_prop}"):
+            st.markdown("**Ajouter un propriétaire**")
+            st.caption("Tous les champs sont obligatoires (*).")
+            nom_p = st.text_input("Nom du propriétaire *", key=f"nom_p_{n_prop}").strip()
+            nature_p = st.selectbox("Nature *", ["partenaire", "municipalite"], key=f"nature_p_{n_prop}")
+            adr_p = st.text_input("Adresse du propriétaire *", key=f"adr_p_{n_prop}").strip()
+            tel_p = st.text_input("Téléphone du propriétaire *", key=f"tel_p_{n_prop}").strip()
+            mail_p = st.text_input("Email du propriétaire *", key=f"mail_p_{n_prop}").strip().lower()
+            if st.form_submit_button("Ajouter le propriétaire"):
+                champs = {"nom": nom_p, "adresse": adr_p, "téléphone": tel_p, "email": mail_p}
+                vides = [libelle for libelle, valeur in champs.items() if not valeur]
+                if vides:
+                    st.error("Champs obligatoires à remplir : " + ", ".join(vides) + ".")
+                elif "@" not in mail_p:
+                    st.error("Indiquez un email valide.")
+                else:
+                    try:
+                        with engine.begin() as cx:
+                            cx.execute(text("INSERT INTO proprietaire(nom,type_prop,adresse,telephone,email) VALUES(:n,:t,:a,:te,:e)"),
+                                       {"n": nom_p, "t": nature_p, "a": adr_p, "te": tel_p, "e": mail_p})
+                    except IntegrityError:
+                        st.error("Cet email est déjà utilisé.")
+                    else:
+                        st.session_state["n_prop"] = n_prop + 1
+                        termine("Propriétaire ajouté.")
+
+        parc_c = q("SELECT code, statut FROM capteur ORDER BY code")
+        actuel = dict(zip(parc_c.code, parc_c.statut))
+        with st.form("statut"):
+            st.markdown("**Changer le statut d’un capteur**")
+            cible = st.selectbox("Capteur", list(actuel), format_func=lambda c: f"{c} (actuellement {actuel[c]})")
+            etat = st.selectbox("Nouveau statut", ["actif", "maintenance", "hors_service"])
+            if st.form_submit_button("Changer le statut"):
+                with engine.begin() as cx:
+                    cx.execute(text("UPDATE capteur SET statut=:s WHERE code=:c"), {"s": etat, "c": cible})
+                termine(f"Capteur {cible} : statut « {etat} ».")
+if espace:
+    st.stop()
 
 pol = filtrer(q("SELECT * FROM v_pollution"))
-sites = filtrer(sites)
 if pol.empty:
     st.warning("Aucune mesure sur les dernières 24 h. Lancez : python etl.py"); st.stop()
 pol = pol.astype({"pm25": float})
@@ -99,26 +497,7 @@ if not alertes.empty:
 - Faire du sport loin des zones signalées et des grands axes.
 - Préférer le bus, le vélo sur les axes calmes ou le covoiturage.""")
 
-def style(fig, h=360):
-    fig.update_layout(height=h, paper_bgcolor="rgba(0,0,0,0)", plot_bgcolor="rgba(0,0,0,0)", margin=dict(l=10, r=10, t=30, b=10))
-    return fig
-
-COUL = {"actif": "#2BB3C0", "maintenance": "#F2C879", "hors_service": "#FF6B5E"}
-
-# Fonds de carte sans étiquettes : le moteur de la carte écrit mal l'arabe (lettres séparées, à l'envers).
-# Les noms des lieux sont ajoutés par l'application, en français.
-CLAIR = "https://basemaps.cartocdn.com/gl/voyager-nolabels-gl-style/style.json"
-SOMBRE = "https://basemaps.cartocdn.com/gl/dark-matter-nolabels-gl-style/style.json"
-
-def carte(couches, texte, fond=CLAIR, pitch=0, bearing=0, centre=(35.810, 10.636), zoom=12):
-    noms = pdk.Layer("TextLayer", data=sites[["site", "lat", "lon"]], get_position="[lon, lat]", get_text="site",
-                     get_size=14, get_color=[255, 255, 255] if fond == SOMBRE else [14, 32, 56],
-                     get_pixel_offset=[0, 18], character_set=pdk.types.String("auto"),
-                     background=True, get_background_color=[14, 32, 56, 220] if fond == SOMBRE else [255, 255, 255, 220])
-    st.pydeck_chart(pdk.Deck(map_style=fond, layers=[*couches, noms], tooltip={"text": texte},
-        initial_view_state=pdk.ViewState(latitude=centre[0], longitude=centre[1], zoom=zoom, pitch=pitch, bearing=bearing)), height=540)
-
-t0, t1, t2, t5, t3, t4, t6, t7 = st.tabs(["📰 Actualités", "🗺️ Pollution", "📡 Capteurs", "🔧 Interventions", "🌱 Citoyens", "🚐 Véhicules", "📈 Analyses", "⚙️ Administration"])
+t0, t1, t2, t5, t3, t4, t6 = st.tabs(["📰 Actualités", "🗺️ Pollution", "📡 Capteurs", "🔧 Interventions", "🌱 Citoyens", "🚐 Véhicules", "📈 Analyses"])
 with t0:
     def actu(rubrique, titre, texte, donnees=None):
         with st.container(border=True):
@@ -211,120 +590,6 @@ with t2:
     st.subheader("Capteurs à inspecter")
     st.dataframe(q("SELECT * FROM v_a_inspecter"), hide_index=True, width="stretch")
 with t5:
-    if "info_tech" in st.session_state:
-        st.success(st.session_state.pop("info_tech"))
-    tech = st.session_state.get("tech_id")
-    if tech is None:
-        with st.expander("Espace technicien : se connecter"):
-            connexion("technicien", "tech_id", "tech1@neosousse.example")
-    else:
-        techs = q("SELECT id_tech, nom, certification FROM technicien ORDER BY id_tech")
-        noms = {int(r.id_tech): f"{r.nom} ({r.certification})" for r in techs.itertuples()}
-        g, dr = st.columns([4, 1])
-        g.subheader(f"Connecté : {noms[tech]}")
-        if dr.button("Se déconnecter", key="sortir_tech"):
-            del st.session_state["tech_id"]
-            st.rerun()
-
-        ROLES = {"intervenant": "réparateur", "validateur": "vérificateur"}
-
-        def lire(sql, **p):  # sans cache : les rôles changent pendant que d'autres techniciens travaillent
-            with engine.connect() as cx:
-                return pd.read_sql(text(sql), cx, params=p)
-
-        def terminer(message):
-            st.session_state["info_tech"] = message
-            st.cache_data.clear()
-            st.rerun()
-
-        liste = q("SELECT uuid::text AS uuid, code, type, statut FROM capteur ORDER BY code")
-        capt = {r.uuid: f"{r.code} ({r.type}, {r.statut})" for r in liste.itertuples()}
-
-        st.markdown("**Choisir mon rôle sur un capteur**")
-        g, dr = st.columns(2)
-        uuid = g.selectbox("Capteur", list(capt), format_func=capt.get)
-        role = dr.radio("Je suis", list(ROLES), format_func=ROLES.get, horizontal=True)
-        pris = lire("SELECT role, id_tech FROM affectation WHERE uuid=:u", u=uuid)
-        titulaires = dict(zip(pris.role, pris.id_tech.astype(int)))
-        autre = titulaires.get(role)
-        mien = next((r for r, t in titulaires.items() if t == tech), None)
-        if autre is not None and autre != tech:
-            st.error(f"Alerte : ce capteur a déjà un {ROLES[role]}, {noms[autre]}.", icon="⚠️")
-        elif autre == tech:
-            st.info(f"Vous êtes déjà le {ROLES[role]} de ce capteur.")
-        elif mien:
-            st.error(f"Alerte : vous êtes déjà le {ROLES[mien]} de ce capteur, vous ne pouvez pas avoir les deux rôles.", icon="⚠️")
-        elif st.button(f"Prendre le rôle de {ROLES[role]}"):
-            try:
-                with engine.begin() as cx:
-                    cx.execute(text("INSERT INTO affectation VALUES(:u,:r,:t)"), {"u": uuid, "r": role, "t": tech})
-            except IntegrityError:
-                st.error("Alerte : ce rôle vient d’être pris par un autre technicien.", icon="⚠️")
-            else:
-                terminer(f"Vous êtes {ROLES[role]} du capteur {capt[uuid]}.")
-
-        miens = lire("""SELECT a.uuid::text AS uuid, c.code, a.role, v.id_tech AS verificateur,
-            EXISTS(SELECT 1 FROM intervention i WHERE i.uuid=a.uuid AND NOT i.validee) AS en_attente
-            FROM affectation a JOIN capteur c USING(uuid)
-            LEFT JOIN affectation v ON v.uuid=a.uuid AND v.role='validateur'
-            WHERE a.id_tech=:t ORDER BY c.code""", t=tech)
-        if not miens.empty:
-            st.markdown("**Mes rôles en cours**")
-        for m in miens.itertuples():
-            g, dr = st.columns([4, 1])
-            etat = "rapport en attente de vérification" if m.en_attente else "en cours"
-            g.write(f"{m.code} : {ROLES[m.role]} ({etat})")
-            if not m.en_attente and dr.button("Libérer", key=f"liberer_{m.uuid}"):
-                with engine.begin() as cx:
-                    cx.execute(text("DELETE FROM affectation WHERE uuid=:u AND id_tech=:t"), {"u": m.uuid, "t": tech})
-                terminer(f"Rôle libéré sur {m.code}.")
-
-        for m in miens[(miens.role == "intervenant") & ~miens.en_attente.astype(bool)].itertuples():
-            with st.expander(f"Saisir le rapport de réparation : {m.code}"):
-                if pd.isna(m.verificateur):
-                    st.info("En attente qu’un autre technicien prenne le rôle de vérificateur.")
-                    continue
-                valideur = int(m.verificateur)
-                st.caption(f"Vérificateur : {noms[valideur]}")
-                with st.form(f"rapport_{m.uuid}"):
-                    g, dr = st.columns(2)
-                    nature = g.selectbox("Nature", ["predictive", "corrective", "curative"])
-                    jour = dr.date_input("Date", format="DD/MM/YYYY", max_value=dt.date.today())
-                    heure = g.time_input("Heure")
-                    duree = dr.number_input("Durée (minutes)", min_value=1, value=45)
-                    cout = g.number_input("Coût (DT)", min_value=0.0, value=100.0)
-                    co2 = dr.number_input("Réduction de CO₂", min_value=0.0, value=0.0)
-                    eco = st.number_input("Économie générée (DT, interventions prédictives)", min_value=0.0, value=0.0)
-                    if st.form_submit_button("Envoyer au vérificateur"):
-                        with engine.begin() as cx:
-                            moy = cx.execute(text("SELECT avg(duree_min)::float, avg(cout)::float FROM intervention WHERE nature=:n"),
-                                             {"n": nature}).first()
-                            conforme = not (moy[0] and (duree > 1.5 * moy[0] or cout > 1.5 * moy[1]))
-                            num = cx.execute(text("""INSERT INTO intervention(date_heure,nature,duree_min,cout,reduction_co2,economie,validation_ia,validee,uuid)
-                                VALUES(:d,:n,:du,:c,:r,:e,:ia,false,:u) RETURNING id_interv"""),
-                                {"d": dt.datetime.combine(jour, heure).astimezone(), "n": nature, "du": duree, "c": cout, "r": co2,
-                                 "e": eco if nature == "predictive" else 0, "ia": conforme, "u": m.uuid}).scalar_one()
-                            for t, r in ((tech, "intervenant"), (valideur, "validateur")):
-                                cx.execute(text("INSERT INTO participe VALUES(:i,:t,:r)"), {"i": num, "t": t, "r": r})
-                        terminer(f"Rapport n° {num} envoyé à {noms[valideur]}.")
-
-        attente = lire("""SELECT i.id_interv AS numero, c.code AS capteur, i.nature, i.date_heure, i.duree_min, i.cout, i.validation_ia
-            FROM intervention i JOIN capteur c USING(uuid) JOIN participe p USING(id_interv)
-            WHERE NOT i.validee AND p.role='validateur' AND p.id_tech=:t ORDER BY 1""", t=tech)
-        st.markdown("**Rapports à vérifier**")
-        if attente.empty:
-            st.info("Aucun rapport en attente de votre vérification.")
-        else:
-            st.dataframe(attente, hide_index=True, width="stretch")
-            num = st.selectbox("Numéro à valider", [int(n) for n in attente.numero])
-            if st.button("Valider l’intervention"):
-                with engine.begin() as cx:
-                    u = cx.execute(text("""UPDATE intervention SET validee=true WHERE id_interv=:i AND EXISTS(
-                        SELECT 1 FROM participe WHERE id_interv=:i AND id_tech=:t AND role='validateur') RETURNING uuid"""),
-                        {"i": num, "t": tech}).scalar()
-                    cx.execute(text("DELETE FROM affectation WHERE uuid=:u"), {"u": u})
-                terminer(f"Intervention n° {num} validée.")
-
     st.subheader("Historique des interventions")
     interv = q("""SELECT i.id_interv AS numero, i.date_heure, c.code AS capteur, i.nature, i.duree_min, i.cout::float cout,
         i.reduction_co2::float reduction_co2, i.economie::float economie,
@@ -348,113 +613,6 @@ with t5:
     st.caption("Le contrôle automatique est une règle simulée : il signale une durée ou un coût supérieur à 1,5 fois la moyenne de la même nature.")
 
 with t3:
-    if "info" in st.session_state:
-        st.success(st.session_state.pop("info"))
-    moi = st.session_state.get("citoyen_id")
-
-    if moi is None:
-        g, dr = st.columns(2)
-        with g:
-            st.subheader("Se connecter")
-            connexion("citoyen", "citoyen_id", "citoyen1@mail.example")
-        with dr:
-            st.subheader("S’inscrire")
-            with st.form("inscription"):
-                nom = st.text_input("Nom et prénom")
-                adresse = st.text_input("Adresse")
-                telephone = st.text_input("Téléphone")
-                email = st.text_input("Email")
-                mdp = st.text_input("Mot de passe (6 caractères au moins)", type="password")
-                modes = st.multiselect("Mobilité préférée", list(q("SELECT mode FROM mode_mobilite ORDER BY mode")["mode"]))
-                if st.form_submit_button("S’inscrire"):
-                    if not nom.strip() or "@" not in email or len(mdp) < 6:
-                        st.error("Indiquez un nom, un email valide et un mot de passe d’au moins 6 caractères.")
-                    else:
-                        try:
-                            with engine.begin() as cx:
-                                nouveau = cx.execute(text("""INSERT INTO citoyen(nom,adresse,telephone,email,score,mot_de_passe)
-                                    VALUES(:n,:a,:t,:e,0,:m) RETURNING id_cit"""),
-                                    {"n": nom.strip(), "a": adresse.strip(), "t": telephone.strip(),
-                                     "e": email.strip().lower(), "m": hacher(mdp)}).scalar_one()
-                                for m in modes:
-                                    cx.execute(text("INSERT INTO preference VALUES(:c,:m)"), {"c": nouveau, "m": m})
-                        except IntegrityError:
-                            st.error("Cet email est déjà inscrit.")
-                        else:
-                            st.session_state["citoyen_id"] = int(nouveau)
-                            enregistrer(f"Inscription enregistrée. Bienvenue {nom.strip()} !")
-    else:
-        x = q(f"""SELECT c.nom, c.adresse, c.telephone, c.email, c.score, string_agg(p.mode, ', ') AS preferences
-            FROM citoyen c LEFT JOIN preference p USING(id_cit) WHERE c.id_cit={int(moi)} GROUP BY c.id_cit""").iloc[0]
-        g, dr = st.columns([4, 1])
-        g.subheader(f"Bonjour {x.nom}")
-        if dr.button("Se déconnecter", key="sortir_citoyen"):
-            del st.session_state["citoyen_id"]
-            st.rerun()
-        st.markdown(f"""- Adresse : {x.adresse}
-- Téléphone : {x.telephone}
-- Email : {x.email}
-- Score d’engagement : {x.score}/100
-- Mobilité préférée : {x.preferences or "non renseignée"}""")
-
-        consultations = q("""SELECT k.id_consult, k.titre, k.date_consult, coalesce(c.nom,'Municipalité') AS propose_par,
-            k.adresse, k.latitude::float AS lat, k.longitude::float AS lon,
-            count(p.id_cit) AS participants FROM consultation k LEFT JOIN citoyen c ON c.id_cit=k.id_auteur
-            LEFT JOIN participation p USING(id_consult) GROUP BY k.id_consult, c.nom ORDER BY k.date_consult DESC, k.id_consult DESC""")
-        st.markdown("**Ajouter une consultation**")
-        if st.session_state.pop("vider_consultation", False):
-            for k in ("lieu_consult", "lieu_consult_gps", "titre_consult"):
-                st.session_state.pop(k, None)
-        titre = st.text_input("Titre de la consultation", key="titre_consult")
-        date_c = st.date_input("Date", format="DD/MM/YYYY")
-        point = None
-        if st.toggle("Indiquer l’emplacement sur la carte", key="ouvrir_consult"):
-            point = choisir_position("lieu_consult")
-        adresse = ""
-        if point:
-            adresse = st.text_input("Adresse (modifiable)", value=adresse_de(*point),
-                                    key=f"adresse_{point[0]}_{point[1]}")
-            repere = st.text_input("Précision (rue, numéro, bâtiment ou repère proche)", key=f"repere_{point[0]}_{point[1]}")
-            st.caption(f"Position exacte enregistrée : {point[0]}, {point[1]}")
-            if repere.strip():
-                adresse = f"{repere.strip()}, {adresse}"
-        if st.button("Ajouter la consultation"):
-            if not titre.strip():
-                st.error("Indiquez un titre.")
-            elif not point:
-                st.error("Choisissez l’emplacement sur la carte.")
-            else:
-                with engine.begin() as cx:
-                    cx.execute(text("""INSERT INTO consultation(titre,date_consult,id_auteur,latitude,longitude,adresse)
-                        VALUES(:t,:d,:a,:la,:lo,:ad)"""),
-                        {"t": titre.strip(), "d": date_c, "a": moi, "la": point[0], "lo": point[1], "ad": adresse.strip()})
-                st.session_state["vider_consultation"] = True
-                enregistrer("Consultation ajoutée : +10 points d’engagement.")
-        st.subheader("Mon historique de participation")
-        st.dataframe(q(f"""SELECT k.titre AS consultation, k.date_consult, p.date_participation FROM participation p
-            JOIN consultation k USING(id_consult) WHERE p.id_cit={int(moi)} ORDER BY p.date_participation DESC"""),
-            hide_index=True, width="stretch")
-        st.subheader("Toutes les consultations")
-        st.caption("Cliquez sur une consultation pour y participer.")
-        choix = st.dataframe(consultations.drop(columns=["id_consult", "lat", "lon"]), hide_index=True, width="stretch",
-                             on_select="rerun", selection_mode=["single-row", "single-cell"],
-                             key=f"tab_consult_{len(consultations)}").selection
-        lignes = list(choix.rows) or [c[0] for c in choix.cells]
-        if lignes:
-            k = consultations.iloc[lignes[0]]
-            deja = not q(f"SELECT 1 FROM participation WHERE id_cit={int(moi)} AND id_consult={int(k.id_consult)}").empty
-            if deja:
-                st.info(f"Vous participez déjà à « {k.titre} ».")
-            elif st.button(f"Participer à « {k.titre} »", type="primary"):
-                with engine.begin() as cx:
-                    cx.execute(text("INSERT INTO participation VALUES(:c,:k,current_date) ON CONFLICT DO NOTHING"),
-                               {"c": moi, "k": int(k.id_consult)})
-                enregistrer("Participation enregistrée : +5 points d’engagement.")
-        situees = consultations.dropna(subset=["lat", "lon"])[["titre", "adresse", "lat", "lon"]]
-        if not situees.empty:
-            carte([pdk.Layer("ScatterplotLayer", data=situees, get_position="[lon, lat]", get_radius=60, radius_min_pixels=7,
-                             get_fill_color=[124, 58, 237], pickable=True)], "{titre}\n{adresse}")
-
     st.subheader("Les citoyens les plus engagés")
     cit = q("SELECT * FROM v_citoyens")
     for col, medaille, r in zip(st.columns(3), "🥇🥈🥉", cit.head(3).itertuples()):
@@ -527,110 +685,3 @@ with t6:
     renta = q("SELECT * FROM v_rentabilite")
     st.dataframe(renta, hide_index=True, width="stretch")
     st.caption("DT économisés pour 1 DT dépensé, sur les interventions validées.")
-
-with t7:
-    if "info_admin" in st.session_state:
-        st.success(st.session_state.pop("info_admin"))
-
-    def termine(message):
-        st.session_state["info_admin"] = message
-        st.cache_data.clear()
-        st.rerun()
-
-    if st.session_state.get("admin_id") is None:
-        st.subheader("Espace administrateur")
-        connexion("administrateur", "admin_id", "admin@neosousse.example")
-    else:
-        if st.button("Se déconnecter", key="sortir_admin"):
-            del st.session_state["admin_id"]
-            st.rerun()
-        props = q("SELECT id_prop, nom FROM proprietaire ORDER BY id_prop")
-        noms_p = dict(zip(props.id_prop.astype(int), props.nom))
-        lieux = q("SELECT id_site, nom FROM site ORDER BY id_site")
-        noms_s = dict(zip(lieux.id_site.astype(int), lieux.nom))
-        st.markdown("**Ajouter un capteur**")
-        if st.session_state.pop("vider_capteur", False):
-            for k in ("lieu_capteur", "lieu_capteur_gps"):
-                st.session_state.pop(k, None)
-        type_c = st.selectbox("Type", ["air", "trafic", "energie", "dechets", "eclairage"])
-        prop_c = st.selectbox("Propriétaire", list(noms_p), format_func=noms_p.get)
-        pose = st.date_input("Date d’installation", format="DD/MM/YYYY", max_value=dt.date.today())
-        point = None
-        if st.toggle("Placer le capteur sur la carte", key="ouvrir_capteur"):
-            point = choisir_position("lieu_capteur")
-        if point:
-            with st.expander("Ajouter une nouvelle zone à cet endroit"):
-                nom_z = st.text_input("Nom de la zone", key="nom_zone")
-                arrs = q("SELECT id_arr, nom FROM arrondissement ORDER BY id_arr")
-                noms_a = dict(zip(arrs.id_arr.astype(int), arrs.nom))
-                arr_z = st.selectbox("Arrondissement", [*noms_a, 0], format_func=lambda i: noms_a.get(i, "Nouvel arrondissement"))
-                nom_a = st.text_input("Nom du nouvel arrondissement", key="nom_arr") if arr_z == 0 else ""
-                if st.button("Créer la zone"):
-                    if not nom_z.strip() or (arr_z == 0 and not nom_a.strip()):
-                        st.error("Indiquez le nom de la zone et, s’il est nouveau, celui de l’arrondissement.")
-                    else:
-                        try:
-                            with engine.begin() as cx:
-                                if arr_z == 0:
-                                    arr_z = cx.execute(text("INSERT INTO arrondissement(nom) VALUES(:n) RETURNING id_arr"),
-                                                       {"n": nom_a.strip()}).scalar_one()
-                                cx.execute(text("""INSERT INTO site(nom,latitude,longitude,source_coord,id_arr)
-                                    VALUES(:n,:la,:lo,:src,:a)"""),
-                                    {"n": nom_z.strip(), "la": point[0], "lo": point[1], "a": int(arr_z),
-                                     "src": f"https://www.openstreetmap.org/?mlat={point[0]}&mlon={point[1]}#map=17/{point[0]}/{point[1]}"})
-                        except IntegrityError:
-                            st.error("Une zone ou un arrondissement porte déjà ce nom.")
-                        else:
-                            st.session_state.pop(f"site_{point[0]}_{point[1]}", None)
-                            termine(f"Zone « {nom_z.strip()} » créée. Vous pouvez maintenant y ajouter le capteur.")
-            proche = q("SELECT id_site, latitude::float lat, longitude::float lon FROM site")
-            proche["d"] = (proche.lat - point[0]) ** 2 + ((proche.lon - point[1]) * 0.81) ** 2
-            defaut = int(proche.sort_values("d").id_site.iloc[0])
-            site_c = st.selectbox("Lieu de rattachement (le plus proche est proposé)", list(noms_s), format_func=noms_s.get,
-                                  index=list(noms_s).index(defaut), key=f"site_{point[0]}_{point[1]}")
-            st.caption(f"Position : {point[0]}, {point[1]}. {adresse_de(*point)}")
-        if st.button("Ajouter le capteur"):
-            if not point:
-                st.error("Placez d’abord le capteur sur la carte.")
-            else:
-                with engine.begin() as cx:
-                    cx.execute(text("LOCK TABLE capteur IN SHARE ROW EXCLUSIVE MODE"))
-                    n = cx.execute(text("SELECT coalesce(max(split_part(code,'-',3)::int),-1)+1 FROM capteur WHERE id_site=:s"),
-                                   {"s": site_c}).scalar_one()
-                    code_c = f"CAP-{site_c}-{n:02d}"
-                    cx.execute(text("""INSERT INTO capteur(code,type,statut,latitude,longitude,date_installation,id_site,id_prop)
-                        VALUES(:c,:t,'actif',:la,:lo,:d,:s,:p)"""),
-                        {"c": code_c, "t": type_c, "la": point[0], "lo": point[1], "d": pose, "s": site_c, "p": prop_c})
-                st.session_state["vider_capteur"] = True
-                termine(f"Capteur {code_c} ajouté.")
-
-        with st.form("nouveau_proprietaire", clear_on_submit=True):
-            st.markdown("**Ajouter un propriétaire**")
-            nom_p = st.text_input("Nom du propriétaire")
-            nature_p = st.selectbox("Nature", ["partenaire", "municipalite"])
-            adr_p = st.text_input("Adresse du propriétaire")
-            tel_p = st.text_input("Téléphone du propriétaire")
-            mail_p = st.text_input("Email du propriétaire")
-            if st.form_submit_button("Ajouter le propriétaire"):
-                if not nom_p.strip() or "@" not in mail_p:
-                    st.error("Indiquez un nom et un email valide.")
-                else:
-                    try:
-                        with engine.begin() as cx:
-                            cx.execute(text("INSERT INTO proprietaire(nom,type_prop,adresse,telephone,email) VALUES(:n,:t,:a,:te,:e)"),
-                                       {"n": nom_p.strip(), "t": nature_p, "a": adr_p, "te": tel_p, "e": mail_p.strip().lower()})
-                    except IntegrityError:
-                        st.error("Cet email est déjà utilisé.")
-                    else:
-                        termine("Propriétaire ajouté.")
-
-        parc_c = q("SELECT code, statut FROM capteur ORDER BY code")
-        actuel = dict(zip(parc_c.code, parc_c.statut))
-        with st.form("statut"):
-            st.markdown("**Changer le statut d’un capteur**")
-            cible = st.selectbox("Capteur", list(actuel), format_func=lambda c: f"{c} (actuellement {actuel[c]})")
-            etat = st.selectbox("Nouveau statut", ["actif", "maintenance", "hors_service"])
-            if st.form_submit_button("Changer le statut"):
-                with engine.begin() as cx:
-                    cx.execute(text("UPDATE capteur SET statut=:s WHERE code=:c"), {"s": etat, "c": cible})
-                termine(f"Capteur {cible} : statut « {etat} ».")
