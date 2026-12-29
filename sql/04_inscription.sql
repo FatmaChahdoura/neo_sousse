@@ -20,7 +20,9 @@ INSERT INTO administrateur(email) VALUES('admin@neosousse.example') ON CONFLICT 
 -- Points d'engagement : +5 par participation, +10 par consultation proposée (plafond 100)
 CREATE OR REPLACE FUNCTION points_participation() RETURNS trigger LANGUAGE plpgsql AS $$
 BEGIN
-  UPDATE citoyen SET score=LEAST(100,score+5) WHERE id_cit=NEW.id_cit;
+  -- l'auteur a déjà ses 10 points de proposition : pas de cumul
+  UPDATE citoyen SET score=LEAST(100,score+5) WHERE id_cit=NEW.id_cit
+    AND NOT EXISTS (SELECT 1 FROM consultation k WHERE k.id_consult=NEW.id_consult AND k.id_auteur=NEW.id_cit);
   RETURN NULL;
 END $$;
 CREATE OR REPLACE TRIGGER t_points_participation AFTER INSERT ON participation FOR EACH ROW EXECUTE FUNCTION points_participation();
@@ -30,6 +32,19 @@ BEGIN
   RETURN NULL;
 END $$;
 CREATE OR REPLACE TRIGGER t_points_consultation AFTER INSERT ON consultation FOR EACH ROW WHEN (NEW.id_auteur IS NOT NULL) EXECUTE FUNCTION points_consultation();
+
+-- Une consultation proposée entre automatiquement dans l'historique de participation de son auteur
+CREATE OR REPLACE FUNCTION inscrire_auteur() RETURNS trigger LANGUAGE plpgsql AS $$
+BEGIN
+  INSERT INTO participation(id_consult,id_cit,date_participation)
+  VALUES(NEW.id_consult,NEW.id_auteur,current_date) ON CONFLICT DO NOTHING;
+  RETURN NULL;
+END $$;
+CREATE OR REPLACE TRIGGER t_inscrire_auteur AFTER INSERT ON consultation FOR EACH ROW WHEN (NEW.id_auteur IS NOT NULL) EXECUTE FUNCTION inscrire_auteur();
+-- rattrapage des consultations déjà proposées
+INSERT INTO participation(id_consult,id_cit,date_participation)
+SELECT id_consult,id_auteur,LEAST(date_consult,current_date) FROM consultation WHERE id_auteur IS NOT NULL
+ON CONFLICT DO NOTHING;
 
 -- Analyse A : indice de risque de panne (règle explicite, pas un modèle appris)
 CREATE OR REPLACE VIEW v_risque_panne AS

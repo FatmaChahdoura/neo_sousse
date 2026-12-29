@@ -1,3 +1,4 @@
+from datetime import date
 import pathlib
 import time
 import datetime as dt
@@ -104,30 +105,45 @@ def style(fig, h=360):
 
 COUL = {"actif": "#2BB3C0", "maintenance": "#F2C879", "hors_service": "#FF6B5E"}
 
-def carte(couches, texte, fond=pdk.map_styles.ROAD, pitch=0, bearing=0, centre=(35.810, 10.636), zoom=12):
-    st.pydeck_chart(pdk.Deck(map_style=fond, layers=couches, tooltip={"text": texte},
+# Fonds de carte sans étiquettes : le moteur de la carte écrit mal l'arabe (lettres séparées, à l'envers).
+# Les noms des lieux sont ajoutés par l'application, en français.
+CLAIR = "https://basemaps.cartocdn.com/gl/voyager-nolabels-gl-style/style.json"
+SOMBRE = "https://basemaps.cartocdn.com/gl/dark-matter-nolabels-gl-style/style.json"
+
+def carte(couches, texte, fond=CLAIR, pitch=0, bearing=0, centre=(35.810, 10.636), zoom=12):
+    noms = pdk.Layer("TextLayer", data=sites[["site", "lat", "lon"]], get_position="[lon, lat]", get_text="site",
+                     get_size=14, get_color=[255, 255, 255] if fond == SOMBRE else [14, 32, 56],
+                     get_pixel_offset=[0, 18], character_set=pdk.types.String("auto"),
+                     background=True, get_background_color=[14, 32, 56, 220] if fond == SOMBRE else [255, 255, 255, 220])
+    st.pydeck_chart(pdk.Deck(map_style=fond, layers=[*couches, noms], tooltip={"text": texte},
         initial_view_state=pdk.ViewState(latitude=centre[0], longitude=centre[1], zoom=zoom, pitch=pitch, bearing=bearing)), height=540)
 
-t0, t1, t2, t5, t3, t4, t6, t7 = st.tabs(["❓ 5 questions", "🗺️ Pollution", "📡 Capteurs", "🔧 Interventions", "🌱 Citoyens", "🚐 Véhicules", "📈 Analyses", "⚙️ Administration"])
+t0, t1, t2, t5, t3, t4, t6, t7 = st.tabs(["📰 Actualités", "🗺️ Pollution", "📡 Capteurs", "🔧 Interventions", "🌱 Citoyens", "🚐 Véhicules", "📈 Analyses", "⚙️ Administration"])
 with t0:
-    def question(titre, reponse, vue, donnees=None):
-        st.subheader(titre)
-        st.success(reponse)
-        if donnees is not None:
-            st.dataframe(donnees, hide_index=True, width="stretch")
-        with st.expander("Voir la requête SQL"):
-            st.code(q(f"SELECT pg_get_viewdef('{vue}', true) AS d").d[0], language="sql")
+    def actu(rubrique, titre, texte, donnees=None):
+        with st.container(border=True):
+            st.caption(f"{rubrique} · {date.today():%d/%m/%Y}")
+            st.subheader(titre)
+            st.write(texte)
+            if donnees is not None:
+                with st.expander("En savoir plus"):
+                    st.dataframe(donnees, hide_index=True, width="stretch")
     tout_pol, dispo_v, cit_v, tr_v = q("SELECT * FROM v_pollution"), q("SELECT * FROM v_disponibilite"), q("SELECT * FROM v_citoyens"), q("SELECT * FROM v_trajets")
-    question("1. Quelles sont les zones les plus polluées sur les dernières 24 heures ?",
-             f"{tout_pol.site[0]} ({tout_pol.arrondissement[0]}) : {tout_pol.pm25[0]} µg/m³ de PM2.5 en moyenne.", "v_pollution", tout_pol)
-    question("2. Quel est le taux de disponibilité des capteurs par arrondissement ?",
-             " ; ".join(f"{r.arrondissement} : {r.taux} %" for r in dispo_v.itertuples()), "v_disponibilite", dispo_v)
-    question("3. Quels sont les citoyens les plus engagés ?",
-             "Les trois premiers : " + ", ".join(f"{r.nom} ({r.score}/100)" for r in cit_v.head(3).itertuples()), "v_citoyens", cit_v)
-    question("4. Combien d’interventions prédictives ce mois-ci, et quelle économie ?",
-             f"{int(pred.nb[0])} interventions prédictives, {float(pred.economie[0]):.2f} DT économisés.", "v_predictif")
-    question("5. Quels trajets ont permis la plus grande réduction de CO₂ ?",
-             f"{tr_v.plaque[0]}, de {tr_v.origine[0]} à {tr_v.destination[0]} : {tr_v.eco_co2[0]} de CO₂ économisé.", "v_trajets",
+    p, t = tout_pol.iloc[0], tr_v.iloc[0]
+    actu("🌫️ Qualité de l’air", f"{p.site}, zone la plus polluée des dernières 24 heures",
+         f"Les capteurs de l’arrondissement {p.arrondissement} y ont relevé en moyenne {p.pm25} µg/m³ de PM2.5.", tout_pol)
+    gauche, droite = st.columns(2)
+    with gauche:
+        d = dispo_v.sort_values("taux", ascending=False).iloc[0]
+        actu("📡 Réseau de capteurs", f"{d.arrondissement} en tête pour la disponibilité des capteurs",
+             " · ".join(f"{r.arrondissement} : {r.taux} %" for r in dispo_v.itertuples()), dispo_v)
+        actu("🔧 Maintenance", f"{int(pred.nb[0])} interventions prédictives ce mois-ci",
+             f"Elles ont permis d’économiser {float(pred.economie[0]):.2f} DT.")
+    with droite:
+        actu("🌱 Vie citoyenne", f"{cit_v.nom[0]}, à la tête de l’engagement citoyen",
+             "Le podium : " + ", ".join(f"{r.nom} ({r.score}/100)" for r in cit_v.head(3).itertuples()) + ".", cit_v)
+        actu("🚐 Mobilité", f"Record d’économie de CO₂ pour le véhicule {t.plaque}",
+             f"Son trajet de {t.origine} à {t.destination} a permis d’économiser {t.eco_co2} de CO₂.",
              tr_v[["plaque", "origine", "destination", "duree_min", "eco_co2"]])
 
 with t1:
@@ -136,7 +152,7 @@ with t1:
     if vue == "Ville en 3D":
         carte([pdk.Layer("ColumnLayer", data=pts, get_position="[lon, lat]", get_elevation="pm25", elevation_scale=28,
                          radius=160, pickable=True, get_fill_color="[255, 230 - pm25 * 6, 80, 230]")],
-              "{site}\n{arrondissement}\nPM2.5 : {pm25}", fond=pdk.map_styles.DARK, pitch=50, bearing=-15)
+              "{site}\n{arrondissement}\nPM2.5 : {pm25}", fond=SOMBRE, pitch=50, bearing=-15)
         st.caption("Plus la colonne est haute, plus l’air est pollué.")
     else:
         carte([
@@ -385,7 +401,6 @@ with t3:
             k.adresse, k.latitude::float AS lat, k.longitude::float AS lon,
             count(p.id_cit) AS participants FROM consultation k LEFT JOIN citoyen c ON c.id_cit=k.id_auteur
             LEFT JOIN participation p USING(id_consult) GROUP BY k.id_consult, c.nom ORDER BY k.date_consult DESC, k.id_consult DESC""")
-        titres = dict(zip(consultations.id_consult.astype(int), consultations.titre))
         st.markdown("**Ajouter une consultation**")
         if st.session_state.pop("vider_consultation", False):
             for k in ("lieu_consult", "lieu_consult_gps", "titre_consult"):
@@ -397,8 +412,12 @@ with t3:
             point = choisir_position("lieu_consult")
         adresse = ""
         if point:
-            adresse = st.text_input("Adresse (modifiable)", value=adresse_de(*point) or f"{point[0]}, {point[1]}",
+            adresse = st.text_input("Adresse (modifiable)", value=adresse_de(*point),
                                     key=f"adresse_{point[0]}_{point[1]}")
+            repere = st.text_input("Précision (rue, numéro, bâtiment ou repère proche)", key=f"repere_{point[0]}_{point[1]}")
+            st.caption(f"Position exacte enregistrée : {point[0]}, {point[1]}")
+            if repere.strip():
+                adresse = f"{repere.strip()}, {adresse}"
         if st.button("Ajouter la consultation"):
             if not titre.strip():
                 st.error("Indiquez un titre.")
@@ -411,20 +430,26 @@ with t3:
                         {"t": titre.strip(), "d": date_c, "a": moi, "la": point[0], "lo": point[1], "ad": adresse.strip()})
                 st.session_state["vider_consultation"] = True
                 enregistrer("Consultation ajoutée : +10 points d’engagement.")
-        with st.form("participation"):
-            st.markdown("**Participer à une consultation**")
-            choisie = st.selectbox("Consultation", list(titres), format_func=titres.get)
-            if st.form_submit_button("Participer"):
-                with engine.begin() as cx:
-                    ajout = cx.execute(text("INSERT INTO participation VALUES(:c,:k,current_date) ON CONFLICT DO NOTHING"),
-                                       {"c": moi, "k": int(choisie)}).rowcount
-                enregistrer("Participation enregistrée : +5 points d’engagement." if ajout else "Vous participez déjà à cette consultation.")
         st.subheader("Mon historique de participation")
         st.dataframe(q(f"""SELECT k.titre AS consultation, k.date_consult, p.date_participation FROM participation p
             JOIN consultation k USING(id_consult) WHERE p.id_cit={int(moi)} ORDER BY p.date_participation DESC"""),
             hide_index=True, width="stretch")
         st.subheader("Toutes les consultations")
-        st.dataframe(consultations.drop(columns=["id_consult", "lat", "lon"]), hide_index=True, width="stretch")
+        st.caption("Cliquez sur une consultation pour y participer.")
+        choix = st.dataframe(consultations.drop(columns=["id_consult", "lat", "lon"]), hide_index=True, width="stretch",
+                             on_select="rerun", selection_mode=["single-row", "single-cell"],
+                             key=f"tab_consult_{len(consultations)}").selection
+        lignes = list(choix.rows) or [c[0] for c in choix.cells]
+        if lignes:
+            k = consultations.iloc[lignes[0]]
+            deja = not q(f"SELECT 1 FROM participation WHERE id_cit={int(moi)} AND id_consult={int(k.id_consult)}").empty
+            if deja:
+                st.info(f"Vous participez déjà à « {k.titre} ».")
+            elif st.button(f"Participer à « {k.titre} »", type="primary"):
+                with engine.begin() as cx:
+                    cx.execute(text("INSERT INTO participation VALUES(:c,:k,current_date) ON CONFLICT DO NOTHING"),
+                               {"c": moi, "k": int(k.id_consult)})
+                enregistrer("Participation enregistrée : +5 points d’engagement.")
         situees = consultations.dropna(subset=["lat", "lon"])[["titre", "adresse", "lat", "lon"]]
         if not situees.empty:
             carte([pdk.Layer("ScatterplotLayer", data=situees, get_position="[lon, lat]", get_radius=60, radius_min_pixels=7,
@@ -502,9 +527,6 @@ with t6:
     renta = q("SELECT * FROM v_rentabilite")
     st.dataframe(renta, hide_index=True, width="stretch")
     st.caption("DT économisés pour 1 DT dépensé, sur les interventions validées.")
-    for titre, vue in [("risque", "v_risque_panne"), ("évolution", "v_evolution"), ("rentabilité", "v_rentabilite")]:
-        with st.expander(f"Requête SQL : {titre}"):
-            st.code(q(f"SELECT pg_get_viewdef('{vue}', true) AS d").d[0], language="sql")
 
 with t7:
     if "info_admin" in st.session_state:
@@ -537,6 +559,30 @@ with t7:
         if st.toggle("Placer le capteur sur la carte", key="ouvrir_capteur"):
             point = choisir_position("lieu_capteur")
         if point:
+            with st.expander("Ajouter une nouvelle zone à cet endroit"):
+                nom_z = st.text_input("Nom de la zone", key="nom_zone")
+                arrs = q("SELECT id_arr, nom FROM arrondissement ORDER BY id_arr")
+                noms_a = dict(zip(arrs.id_arr.astype(int), arrs.nom))
+                arr_z = st.selectbox("Arrondissement", [*noms_a, 0], format_func=lambda i: noms_a.get(i, "Nouvel arrondissement"))
+                nom_a = st.text_input("Nom du nouvel arrondissement", key="nom_arr") if arr_z == 0 else ""
+                if st.button("Créer la zone"):
+                    if not nom_z.strip() or (arr_z == 0 and not nom_a.strip()):
+                        st.error("Indiquez le nom de la zone et, s’il est nouveau, celui de l’arrondissement.")
+                    else:
+                        try:
+                            with engine.begin() as cx:
+                                if arr_z == 0:
+                                    arr_z = cx.execute(text("INSERT INTO arrondissement(nom) VALUES(:n) RETURNING id_arr"),
+                                                       {"n": nom_a.strip()}).scalar_one()
+                                cx.execute(text("""INSERT INTO site(nom,latitude,longitude,source_coord,id_arr)
+                                    VALUES(:n,:la,:lo,:src,:a)"""),
+                                    {"n": nom_z.strip(), "la": point[0], "lo": point[1], "a": int(arr_z),
+                                     "src": f"https://www.openstreetmap.org/?mlat={point[0]}&mlon={point[1]}#map=17/{point[0]}/{point[1]}"})
+                        except IntegrityError:
+                            st.error("Une zone ou un arrondissement porte déjà ce nom.")
+                        else:
+                            st.session_state.pop(f"site_{point[0]}_{point[1]}", None)
+                            termine(f"Zone « {nom_z.strip()} » créée. Vous pouvez maintenant y ajouter le capteur.")
             proche = q("SELECT id_site, latitude::float lat, longitude::float lon FROM site")
             proche["d"] = (proche.lat - point[0]) ** 2 + ((proche.lon - point[1]) * 0.81) ** 2
             defaut = int(proche.sort_values("d").id_site.iloc[0])

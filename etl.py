@@ -13,7 +13,7 @@ def simuler(codes):
     heures = pd.date_range(end=pd.Timestamp.now(tz="UTC").floor("h"), periods=48, freq="h")
     lignes = []
     for code in codes:
-        base = {"1": 18, "2": 12, "3": 12, "4": 22, "5": 20, "6": 32, "7": 30}[code.split("-")[1]]
+        base = {"1": 18, "2": 12, "3": 12, "4": 22, "5": 20, "6": 32, "7": 30}.get(code.split("-")[1], 18)
         for h in heures:
             v = max(1, base + 8 * np.sin((h.hour - 6) / 24 * 2 * np.pi) + rng.normal(0, 3))
             lignes.append((code, h.isoformat(), "PM2.5", f"{v:.1f}".replace(".", ",")))

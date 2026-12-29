@@ -13,13 +13,21 @@ def _geocoder(lat, lon):
         {"format": "jsonv2", "lat": lat, "lon": lon, "accept-language": "fr"})
     req = urllib.request.Request(url, headers={"User-Agent": "NeoSousse-projet-etudiant/1.0"})
     with urllib.request.urlopen(req, timeout=6) as r:
-        return json.load(r).get("display_name", "")
+        return json.load(r).get("address", {})
+
+def formater(a, lat, lon):
+    """Adresse courte ; les coordonnées remplacent la rue quand OpenStreetMap n'en donne pas."""
+    rue = " ".join(x for x in (a.get("house_number"), a.get("road") or a.get("pedestrian")) if x)
+    quartier = a.get("neighbourhood") or a.get("quarter") or a.get("suburb") or ""
+    ville = " ".join(x for x in (a.get("postcode"), a.get("city") or a.get("town") or "Sousse") if x)
+    morceaux = [rue or f"Point {lat}, {lon}", quartier, ville]
+    return ", ".join(dict.fromkeys(m for m in morceaux if m))
 
 def adresse_de(lat, lon):
     try:
-        return _geocoder(lat, lon)  # un échec n'est pas mis en cache
+        return formater(_geocoder(lat, lon), lat, lon)  # un échec n'est pas mis en cache
     except Exception:
-        return ""
+        return formater({}, lat, lon)
 
 def choisir_position(cle):
     """Affiche la carte et renvoie (lat, lon), ou None tant que rien n'est choisi."""
